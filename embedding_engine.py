@@ -1,14 +1,15 @@
 """
 embedding_engine.py
 
-Modular utilities for generating BERT word embeddings and reducing
-them to 3D coordinates via PCA.
+Modular utilities for generating BERT word embeddings, reducing
+them to 3D coordinates via PCA, and predicting the next word
+using a masked language model.
 """
 
 import torch
 import numpy as np
 from sklearn.decomposition import PCA
-from transformers import AutoTokenizer, AutoModel
+from transformers import DistilBertTokenizer, DistilBertForMaskedLM
 
 # Global singletons for the model and tokenizer to avoid reloading on every interaction.
 _MODEL_NAME = "distilbert-base-uncased"
@@ -18,12 +19,12 @@ _device = None
 
 
 def _load_model():
-    """Lazy-load the tokenizer and model once."""
+    """Lazy-load the tokenizer and masked-LM model once."""
     global _tokenizer, _model, _device
     if _tokenizer is None or _model is None:
         _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        _tokenizer = AutoTokenizer.from_pretrained(_MODEL_NAME)
-        _model = AutoModel.from_pretrained(_MODEL_NAME)
+        _tokenizer = DistilBertTokenizer.from_pretrained(_MODEL_NAME)
+        _model = DistilBertForMaskedLM.from_pretrained(_MODEL_NAME)
         _model.to(_device)
         _model.eval()
     return _tokenizer, _model, _device
@@ -51,6 +52,7 @@ def get_word_embeddings(sentence: str):
         The vector for each word.
     """
     tokenizer, model, device = _load_model()
+    encoder = model.distilbert  # underlying transformer encoder
 
     # Encode and keep track of which word each token belongs to.
     encoded = tokenizer(
@@ -66,7 +68,7 @@ def get_word_embeddings(sentence: str):
     word_ids = encoded.word_ids(batch_index=0)
 
     with torch.no_grad():
-        outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+        outputs = encoder(input_ids=input_ids, attention_mask=attention_mask)
     # last_hidden_state shape: (batch, seq_len, hidden_size)
     token_embeddings = outputs.last_hidden_state[0].cpu().numpy()
 
@@ -140,3 +142,64 @@ def reduce_to_3d(embeddings_list, labels_list=None, fit_on_combined=True):
         explained_variance = sum(pca.explained_variance_ratio_)
 
     return coords_list, labels_list or [[]] * len(coords_list), explained_variance
+
+
+def predict_next_words(sentence: str, top_k: int = 5):
+    """
+    Predict the top-k most probable next words for a sentence.
+
+    This function appends a [MASK] token to the end of the input sentence,
+    runs it through a DistilBERT masked language model, extracts the logits
+    at the mask position, applies softmax, and returns the top-k candidates.
+
+    Parameters
+    ----------
+    sentence : str
+        Input sentence (e.g. "Machine learning is").
+    top_k : int, optional
+        Number of top predictions to return (default 5).
+
+    Returns
+    -------
+    list[tuple[str, float]]
+        A list of (word, probability_percentage) tuples, sorted from most
+        to least probable.
+    """
+    tokenizer, model, device = _load_model()
+
+    # Append the mask token to the sentence.
+    masked_sentence = sentence + " " + tokenizer.mask_token
+
+    encoded = tokenizer(
+        masked_sentence,
+        return_tensors="pt",
+        add_special_tokens=True,
+    )
+    input_ids = encoded["input_ids"].to(device)
+    attention_mask = encoded["attention_mask"].to(device)
+
+    # Find the index of the [MASK] token.
+    mask_token_id = tokenizer.mask_token_id
+    mask_position = (input_ids == mask_token_id).nonzero(as_tuple=True)[1].item()
+
+    with torch.no_grad():
+        outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+
+    # outputs.logits shape: (batch, seq_len, vocab_size)
+    mask_logits = outputs.logits[0, mask_position, :]
+
+    # Convert logits to probabilities with softmax.
+    probabilities = torch.softmax(mask_logits, dim=0)
+
+    # Get top-k token ids and their probabilities.
+    top_probs, top_indices = torch.topk(probabilities, k=top_k)
+
+    results = []
+    for prob, idx in zip(top_probs, top_indices):
+        token_str = tokenizer.convert_ids_to_tokens(idx.item())
+        # Strip the leading '##' from sub-word tokens for cleaner display.
+        if token_str.startswith("##"):
+            token_str = token_str[2:]
+        results.append((token_str, float(prob.item()) * 100))
+
+    return results

@@ -11,7 +11,8 @@ Usage:
 import streamlit as st
 import plotly.graph_objects as go
 import numpy as np
-from embedding_engine import get_word_embeddings, reduce_to_3d
+import pandas as pd
+from embedding_engine import get_word_embeddings, reduce_to_3d, predict_next_words
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Page config
@@ -156,6 +157,62 @@ layout = go.Layout(
 
 fig = go.Figure(data=traces, layout=layout)
 st.plotly_chart(fig, use_container_width=True)
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Next-word prediction
+# ──────────────────────────────────────────────────────────────────────────────
+st.divider()
+st.header("Next-Word Prediction")
+st.markdown(
+    """
+    The masked language model predicts the most likely next word(s) for the
+    primary sentence.  A `[MASK]` token is appended internally; the probabilities
+    below are extracted at that position.
+    """
+)
+
+# Use Sentence A (or the single input) as the target for next-word prediction.
+target_sentence = sentence_a.strip()
+
+if target_sentence:
+    try:
+        predictions = predict_next_words(target_sentence, top_k=5)
+        pred_df = pd.DataFrame(
+            predictions, columns=["Word", "Probability (%)"]
+        ).sort_values("Probability (%)", ascending=True)
+
+        col_left, col_right = st.columns([2, 3])
+        with col_left:
+            st.dataframe(
+                pred_df.sort_values("Probability (%)", ascending=False),
+                use_container_width=True,
+                hide_index=True,
+            )
+        with col_right:
+            # Horizontal bar chart using Plotly for a polished look.
+            chart_fig = go.Figure(
+                go.Bar(
+                    x=pred_df["Probability (%)"],
+                    y=pred_df["Word"],
+                    orientation="h",
+                    marker=dict(color="#636EFA"),
+                    text=[f"{p:.2f}%" for p in pred_df["Probability (%)"]],
+                    textposition="outside",
+                )
+            )
+            chart_fig.update_layout(
+                xaxis_title="Probability (%)",
+                yaxis_title="",
+                margin=dict(l=10, r=10, b=10, t=10),
+                height=300,
+                paper_bgcolor="white",
+                plot_bgcolor="white",
+            )
+            st.plotly_chart(chart_fig, use_container_width=True)
+    except Exception as e:
+        st.error(f"Error predicting next words: {e}")
+else:
+    st.info("Type a sentence above to see next-word predictions.")
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Optional raw-data expander
